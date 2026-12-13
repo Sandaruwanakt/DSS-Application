@@ -21,4 +21,3 @@ python -m streamlit run app.py
 In [Streamlit Community Cloud](https://share.streamlit.io/), create an app from this repository, select the branch containing these files and enter `app.py` as the entry point. Streamlit hosts the Python application and GitHub stores the source. [Streamlit deployment guide](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
 
 This application and its banner were developed with OpenAI assistance for an MSc coursework demonstration.
-

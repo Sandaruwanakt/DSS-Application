@@ -1,0 +1,281 @@
+"""Local Royal Hope capacity dashboard. Developed with OpenAI Codex assistance."""
+
+from base64 import b64encode
+from pathlib import Path
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from capacity_dss import (
+    MISSED_PRESSURE_COST,
+    OTHER_REVIEW_COST,
+    PRESSURE_RATE,
+    capacity_decision,
+    compare_policies,
+    forecast_accuracy,
+    forecast_next_day,
+    load_sitrep,
+    occupied_forecast,
+    rolling_forecasts,
+    select_rule,
+)
+
+
+SOURCE = Path(__file__).with_name("Royal_Hope_Hospital_Daily_Sitrep.csv")
+DEMO_SOURCE = Path(__file__).with_name("demo_sitrep.csv")
+BANNER = Path(__file__).parent / "assets" / "hospital.webp"
+
+
+@st.cache_data(show_spinner=False)
+def load_dashboard(source, modified_at):
+    # Include the CSV modification time in the cache key.
+    data = load_sitrep(source)
+    features, development_dates, test_dates, forecasts = rolling_forecasts(data)
+    planned = data["beds_open"].shift()
+    pressure = data["occupancy_pct"] >= 100 * PRESSURE_RATE
+    rule = select_rule(forecasts, development_dates, planned, pressure).iloc[0]
+    method, rate = rule["Method"], float(rule["Review threshold"])
+    date, ridge, estimates = forecast_next_day(data, features)
+    historical = pd.DataFrame({
+        "Observed": data.loc[test_dates, "beds_occupied"],
+        "Decision forecast": occupied_forecast(forecasts, method, test_dates),
+        "Review trigger": planned.loc[test_dates] * rate,
+        "Pressure threshold": data.loc[test_dates, "beds_open"] * PRESSURE_RATE,
+    })
+    alerts = [
+        capacity_decision(beds, capacity, rate, PRESSURE_RATE).review
+        for beds, capacity in zip(historical["Decision forecast"], planned.loc[test_dates])
+    ]
+    historical["Missed pressure day"] = pressure.loc[test_dates] & ~pd.Series(
+        alerts, index=test_dates
+    )
+    return {
+        "date": date,
+        "last_sitrep": data.index[-1],
+        "default_capacity": int(data["beds_open"].iloc[-1]),
+        "method": method,
+        "rate": rate,
+        "attendances": ridge["attendances"],
+        "occupied_beds": estimates[method],
+        "history": historical,
+        "policy_scores": compare_policies(forecasts, test_dates, planned, pressure, method, rate),
+        "accuracy": forecast_accuracy(data, forecasts, test_dates),
+    }
+
+
+def backtest_chart(history):
+    series = ["Observed", "Decision forecast", "Review trigger", "Pressure threshold"]
+    chart_data = (
+        history[series].rename_axis("Date").reset_index()
+        .melt(id_vars="Date", var_name="Series", value_name="Occupied beds")
+    )
+    lines = alt.Chart(chart_data).mark_line(strokeWidth=2).encode(
+        x=alt.X("Date:T", axis=alt.Axis(format="%d %b")),
+        y=alt.Y("Occupied beds:Q", scale=alt.Scale(zero=False)),
+        color=alt.Color("Series:N", scale=alt.Scale(
+            domain=series, range=["#243a51", "#007d83", "#a15c15", "#896383"],
+        ), legend=alt.Legend(title=None, orient="bottom")),
+        strokeDash=alt.StrokeDash("Series:N", scale=alt.Scale(
+            domain=series, range=[[1, 0], [6, 3], [2, 3], [8, 4, 2, 4]],
+        ), legend=None),
+        tooltip=[
+            alt.Tooltip("Date:T", format="%d %b %Y"),
+            alt.Tooltip("Series:N"),
+            alt.Tooltip("Occupied beds:Q", format=".1f"),
+        ],
+    )
+    misses = history.loc[history["Missed pressure day"]].rename_axis("Date").reset_index()
+    markers = alt.Chart(misses).mark_point(
+        shape="diamond", filled=True, size=95, color="#b62432", stroke="white", strokeWidth=1,
+    ).encode(
+        x="Date:T",
+        y=alt.Y("Observed:Q", title="Occupied beds"),
+        tooltip=[
+            alt.Tooltip("Date:T", format="%d %b %Y"),
+            alt.Tooltip("Observed:Q", title="Observed occupied beds"),
+            alt.Tooltip("Decision forecast:Q", format=".1f"),
+        ],
+    )
+    return (lines + markers).properties(height=295)
+
+
+def scenario_chart(base_occupancy, scenario_occupancy, review_rate):
+    labels = ["Base forecast", "Selected scenario"]
+    values = pd.DataFrame({
+        "Case": labels,
+        "Occupancy": [base_occupancy, scenario_occupancy],
+    })
+    thresholds = pd.DataFrame({
+        "Threshold": ["Review trigger", "Planning target", "Staffed capacity"],
+        "Occupancy": [review_rate, PRESSURE_RATE, 1.0],
+    })
+    upper_limit = max(1.04, scenario_occupancy * 1.04)
+    axis = alt.X(
+        "Occupancy:Q", title="Projected occupancy", axis=alt.Axis(format=".0%"),
+        scale=alt.Scale(domain=[0, upper_limit]),
+    )
+    bars = alt.Chart(values).mark_bar(size=20, cornerRadiusEnd=4).encode(
+        x=axis,
+        y=alt.Y("Case:N", sort=labels, title=None),
+        color=alt.Color("Case:N", scale=alt.Scale(
+            domain=labels, range=["#8ea5b8", "#007d83"],
+        ), legend=None),
+        tooltip=["Case:N", alt.Tooltip("Occupancy:Q", format=".1%")],
+    )
+    rules = alt.Chart(thresholds).mark_rule(strokeWidth=2).encode(
+        x=axis,
+        color=alt.Color("Threshold:N", scale=alt.Scale(
+            domain=thresholds["Threshold"].tolist(), range=["#a15c15", "#896383", "#243a51"],
+        ), legend=alt.Legend(title=None, orient="bottom")),
+        strokeDash=alt.value([4, 3]),
+        tooltip=["Threshold:N", alt.Tooltip("Occupancy:Q", format=".0%")],
+    )
+    return (bars + rules).resolve_scale(color="independent").properties(height=105)
+
+
+st.set_page_config(page_title="Royal Hope | Bed Capacity Planner", page_icon="🏥", layout="wide")
+photo = ""
+if BANNER.is_file():
+    encoded_banner = b64encode(BANNER.read_bytes()).decode("ascii")
+    photo = f", url('data:image/webp;base64,{encoded_banner}')"
+st.html(f"""
+    <style>
+      .capacity-hero {{
+        margin-bottom: .7rem;
+        padding: clamp(1.5rem, 4vw, 3.25rem);
+        min-height: 15rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        border-radius: 1.25rem;
+        color: white;
+        background-color: #123b46;
+        background-image: linear-gradient(90deg,#102d39 0%,#102d39ed 33%,#102d395c 100%){photo};
+        background-size: cover;
+        background-position: center;
+      }}
+      .capacity-hero h1 {{color: white; margin: .25rem 0 .55rem; padding: 0;
+        font-size: clamp(2rem, 5vw, 4rem); line-height: 1.07; letter-spacing: -.04em;}}
+      .capacity-hero p {{margin: 0; max-width: 37rem; color: #f4faf9;}}
+      .capacity-hero .hospital {{font-size: .9rem; font-weight: 700; color: #bbede5;}}
+    </style>
+    <header class="capacity-hero">
+      <p class="hospital">Royal Hope Hospital · Emergency department</p>
+      <h1>Bed capacity planner</h1>
+      <p>See whether tomorrow’s forecast calls for extra staffed beds.</p>
+    </header>
+""")
+
+source = SOURCE if SOURCE.is_file() else DEMO_SOURCE
+demo_mode = source == DEMO_SOURCE
+try:
+    view = load_dashboard(source, source.stat().st_mtime_ns)
+except (OSError, ValueError, KeyError) as error:
+    st.error(f"Manual review required. The hospital sitrep could not be processed. {error}")
+    st.stop()
+
+st.caption(
+    f"{'Public demo · Synthetic data' if demo_mode else 'Coursework dataset'} · "
+    f"Forecast for {view['date']:%d %B %Y} · "
+    f"Latest sitrep {view['last_sitrep']:%d %B %Y}"
+)
+plan_tab, test_tab = st.tabs(["Plan tomorrow", "How well did it work?"])
+
+with plan_tab:
+    controls, recommendation = st.columns([1, 2], gap="large")
+    with controls:
+        with st.container(border=True):
+            st.markdown("#### Try a scenario")
+            capacity = st.number_input(
+                "Planned staffed beds", min_value=1, step=1, value=view["default_capacity"],
+                key="staffed_beds",
+            )
+            shock = st.slider("Additional occupied beds", 0, 80, 0, key="demand_shock")
+            st.caption("Enter how many beds can be staffed. Use the slider to test what happens if more beds are needed.")
+    with recommendation:
+        with st.container(border=True):
+            st.markdown("#### Capacity decision")
+            projected_beds = view["occupied_beds"] + shock
+            decision = capacity_decision(projected_beds, capacity, view["rate"], PRESSURE_RATE)
+            if decision.review:
+                st.warning(decision.action)
+            else:
+                st.success(decision.action)
+            if decision.review:
+                st.write(f"Projected occupancy has reached the {view['rate']:.0%} review threshold.")
+            else:
+                st.write(f"Projected occupancy is below the {view['rate']:.0%} review threshold.")
+            demand, beds, occupancy, extra = st.columns(4)
+            demand.metric("Forecast A&E attendances", f"{view['attendances']:.0f}")
+            beds.metric("Projected occupied beds", f"{projected_beds:.1f}")
+            occupancy.metric(
+                "Projected occupancy", f"{decision.occupancy:.1%}",
+                delta=f"+{100 * shock / capacity:.1f} pp vs base" if shock else None,
+                delta_color="inverse",
+            )
+            extra.metric(
+                "Extra staffed beds", decision.extra_staffed_beds,
+                help=f"Additional staffed beds needed to bring projected occupancy to {PRESSURE_RATE:.0%} or below.",
+            )
+            st.altair_chart(
+                scenario_chart(view["occupied_beds"] / capacity, decision.occupancy, view["rate"]),
+                width="stretch",
+            )
+            st.caption("The duty manager checks live occupancy, discharges and staffing before opening beds.")
+
+    st.markdown("#### Compare demand scenarios")
+    rows = []
+    for extra_demand in sorted({0, 10, 20, 30, shock}):
+        projected = view["occupied_beds"] + extra_demand
+        result = capacity_decision(projected, capacity, view["rate"], PRESSURE_RATE)
+        rows.append({
+            "Additional occupied beds": extra_demand,
+            "Projected occupied beds": projected,
+            "Occupancy (%)": 100 * result.occupancy,
+            "Extra staffed beds": result.extra_staffed_beds,
+            "Action": result.action,
+        })
+    scenario_table = pd.DataFrame(rows).round(1)
+    st.dataframe(scenario_table, hide_index=True, width="stretch")
+    export = scenario_table.assign(
+        **{
+            "Forecast date": view["date"].date().isoformat(),
+            "Planned staffed beds": capacity,
+            "Alert method": view["method"],
+            "Review threshold (%)": 100 * view["rate"],
+            "Planning target (%)": 100 * PRESSURE_RATE,
+            "Selected scenario": scenario_table["Additional occupied beds"].eq(shock),
+        }
+    )
+    st.download_button(
+        "Download scenarios (CSV)", export.to_csv(index=False).encode("utf-8"),
+        file_name=f"royal-hope-scenarios-{view['date']:%Y-%m-%d}.csv", mime="text/csv",
+    )
+
+with test_tab:
+    history = view["history"]
+    st.subheader("How the alert performed")
+    st.caption(
+        f"{history.index[0]:%d %b} to {history.index[-1]:%d %b %Y} · {len(history)} test days · "
+        f"{view['method']} with a {view['rate']:.0%} review threshold"
+    )
+    st.write(f"A high-pressure day is one when at least {PRESSURE_RATE:.0%} of staffed beds were occupied.")
+    scores = view["policy_scores"]
+    frozen = scores.loc["Frozen rule"]
+    hits, misses, reviews = st.columns(3)
+    pressure_days = frozen["Pressure days flagged"] + frozen["Pressure days missed"]
+    hits.metric("Pressure days flagged", f"{frozen['Pressure days flagged']} of {pressure_days}")
+    misses.metric("Pressure days missed", int(frozen["Pressure days missed"]))
+    reviews.metric("Total reviews", f"{frozen['Total reviews']} of {len(history)}")
+    st.altair_chart(backtest_chart(history), width="stretch")
+    if history["Missed pressure day"].any():
+        st.caption("Red diamonds mark observed pressure days that did not trigger a review.")
+    st.markdown("#### Decision comparison")
+    st.dataframe(scores, width="stretch")
+    st.caption(
+        f"Illustrative cost: {MISSED_PRESSURE_COST} points per missed pressure day "
+        f"and {OTHER_REVIEW_COST} per review on another day."
+    )
+    st.markdown("#### Forecast accuracy")
+    st.dataframe(view["accuracy"].sort_values("Occupied-bed MAE").round(2), width="stretch")
