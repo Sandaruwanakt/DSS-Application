@@ -197,14 +197,14 @@ st.html(f"""
       .capacity-hero {{
         margin-bottom: .7rem;
         padding: clamp(1.5rem, 4vw, 3.25rem);
-        min-height: 15rem;
+        min-height: clamp(12rem, 23vw, 18rem);
         display: flex;
         flex-direction: column;
         justify-content: center;
         border-radius: 1.25rem;
         color: white;
         background-color: #123b46;
-        background-image: linear-gradient(90deg,#102d39 0%,#102d39ed 33%,#102d395c 100%){photo};
+        background-image: linear-gradient(90deg,#0b2833 0%,#102d39ee 42%,#102d397d 100%){photo};
         background-size: cover;
         background-position: center;
       }}
@@ -221,6 +221,16 @@ st.html(f"""
       }}
       [data-testid="stMetricLabel"] p {{white-space: normal;}}
       [data-testid="stMetricValue"] {{font-variant-numeric: tabular-nums;}}
+      [data-testid="stMetricValue"] > div {{font-size: clamp(1.5rem, 2.5vw, 2.2rem);}}
+      [data-testid="stTabs"] [role="tab"] {{font-weight: 650; min-height: 2.65rem;}}
+      .decision-summary {{padding: .85rem 1rem; border-radius: .65rem;
+        background: rgba(0,125,131,.09); border-inline-start: 4px solid #007d83;}}
+      .decision-summary.review {{background: rgba(161,92,21,.11); border-inline-start-color: #a15c15;}}
+      .decision-summary p {{margin: .2rem 0 0;}}
+      .decision-summary strong {{font-size: 1.18rem;}}
+      @media (max-width: 640px) {{
+        .capacity-hero {{background-position: 60% center; padding: 1.35rem;}}
+      }}
     </style>
     <header class="capacity-hero">
       <p class="hospital">Royal Hope Hospital · Emergency department</p>
@@ -256,51 +266,57 @@ st.caption(
     f"Forecast for {view['date']:%d %B %Y} · "
     f"Latest sitrep {view['last_sitrep']:%d %B %Y}"
 )
-plan_tab, test_tab = st.tabs(["Plan tomorrow", "How well did it work?"])
+plan_tab, test_tab = st.tabs(["Capacity planner", "Backtest"])
+
+
+def reset_scenario(default_capacity):
+    st.session_state["staffed_beds"] = default_capacity
+    st.session_state["demand_shock"] = 0
 
 with plan_tab:
-    controls, recommendation = st.columns([1, 2], gap="large")
+    controls, recommendation = st.columns([1, 2.3], gap="large")
     with controls:
         with st.container(border=True):
-            st.markdown("#### Try a scenario")
+            st.markdown("#### Scenario controls")
             capacity = st.number_input(
                 "Planned staffed beds", min_value=1, step=1, value=view["default_capacity"],
                 key="staffed_beds",
             )
             shock = st.slider("Additional occupied beds", 0, 80, 0, key="demand_shock")
-            st.caption("Enter how many beds can be staffed. Use the slider to test what happens if more beds are needed.")
+            st.button("Reset scenario", on_click=reset_scenario, args=(view["default_capacity"],))
     with recommendation:
         with st.container(border=True):
             st.markdown("#### Capacity decision")
             projected_beds = view["occupied_beds"] + shock
             decision = capacity_decision(projected_beds, capacity, view["rate"], PRESSURE_RATE)
-            if decision.review:
-                st.warning(decision.action)
-            else:
-                st.success(decision.action)
-            if decision.review:
-                st.write(f"Projected occupancy has reached the {view['rate']:.0%} review threshold.")
-            else:
-                st.write(f"Projected occupancy is below the {view['rate']:.0%} review threshold.")
-            demand, beds, occupancy, extra = st.columns(4)
-            demand.metric("Forecast A&E attendances", f"{view['attendances']:.0f}")
-            beds.metric("Projected occupied beds", f"{projected_beds:.1f}")
-            occupancy.metric(
-                "Projected occupancy", f"{decision.occupancy:.1%}",
-                delta=f"+{100 * shock / capacity:.1f} pp vs base" if shock else None,
-                delta_color="inverse",
-            )
-            extra.metric(
-                "Extra staffed beds", decision.extra_staffed_beds,
-                help=f"Additional staffed beds needed to bring projected occupancy to {PRESSURE_RATE:.0%} or below.",
-            )
+            relation = "at or above" if decision.review else "below"
+            review_class = " review" if decision.review else ""
+            st.html(f"""
+                <div class="decision-summary{review_class}" role="status">
+                    <strong>{decision.action}</strong>
+                    <p>Projected occupancy is {relation} the {view['rate']:.0%} review trigger.</p>
+                </div>
+            """)
             st.altair_chart(
                 scenario_chart(view["occupied_beds"] / capacity, decision.occupancy, view["rate"]),
                 width="stretch",
             )
             st.caption("The duty manager checks live occupancy, discharges and staffing before opening beds.")
 
-    st.markdown("#### Compare demand scenarios")
+    demand, beds, occupancy, extra = st.columns(4)
+    demand.metric("Forecast A&E attendances", f"{view['attendances']:.0f}")
+    beds.metric("Projected occupied beds", f"{projected_beds:.1f}")
+    occupancy.metric(
+        "Projected occupancy", f"{decision.occupancy:.1%}",
+        delta=f"+{100 * shock / capacity:.1f} pp vs base" if shock else None,
+        delta_color="inverse",
+    )
+    extra.metric(
+        "Extra staffed beds", decision.extra_staffed_beds,
+        help=f"Additional staffed beds needed to bring projected occupancy to {PRESSURE_RATE:.0%} or below.",
+    )
+
+    st.markdown("#### Occupancy as demand rises")
     st.altair_chart(
         demand_curve(view["occupied_beds"], capacity, shock, view["rate"]),
         width="stretch",
@@ -318,7 +334,13 @@ with plan_tab:
             "Action": result.action,
         })
     scenario_table = pd.DataFrame(rows).round(1)
-    st.dataframe(scenario_table, hide_index=True, width="stretch")
+    st.dataframe(
+        scenario_table, hide_index=True, width="stretch",
+        column_config={
+            "Projected occupied beds": st.column_config.NumberColumn(format="%.1f"),
+            "Occupancy (%)": st.column_config.NumberColumn(format="%.1f%%"),
+        },
+    )
     export = scenario_table.assign(
         **{
             "Forecast date": view["date"].date().isoformat(),
