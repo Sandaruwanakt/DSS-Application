@@ -1,6 +1,8 @@
 """Local Royal Hope capacity dashboard. Developed with OpenAI Codex assistance."""
 
 from base64 import b64encode
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 import altair as alt
@@ -23,13 +25,10 @@ from capacity_dss import (
 
 
 SOURCE = Path(__file__).with_name("Royal_Hope_Hospital_Daily_Sitrep.csv")
-DEMO_SOURCE = Path(__file__).with_name("demo_sitrep.csv")
 BANNER = Path(__file__).parent / "assets" / "hospital.webp"
 
 
-@st.cache_data(show_spinner=False)
-def load_dashboard(source, modified_at):
-    # Include the CSV modification time in the cache key.
+def load_dashboard(source):
     data = load_sitrep(source)
     features, development_dates, test_dates, forecasts = rolling_forecasts(data)
     planned = data["beds_open"].shift()
@@ -167,16 +166,30 @@ st.html(f"""
     </header>
 """)
 
-source = SOURCE if SOURCE.is_file() else DEMO_SOURCE
-demo_mode = source == DEMO_SOURCE
 try:
-    view = load_dashboard(source, source.stat().st_mtime_ns)
+    if SOURCE.is_file():
+        csv_data = SOURCE.read_bytes()
+    else:
+        upload = st.file_uploader("Upload the lecturer’s hospital sitrep CSV", type=["csv"])
+        if upload is None:
+            st.session_state.pop("coursework_view", None)
+            st.info("Upload Royal_Hope_Hospital_Daily_Sitrep.csv to see the forecasts and backtest.")
+            st.stop()
+        csv_data = upload.getvalue()
+    fingerprint = sha256(csv_data).hexdigest()
+    saved = st.session_state.get("coursework_view")
+    if saved is None or saved[0] != fingerprint:
+        st.session_state.pop("coursework_view", None)
+        with st.spinner("Calculating forecasts and backtest results…"):
+            saved = (fingerprint, load_dashboard(BytesIO(csv_data)))
+        st.session_state["coursework_view"] = saved
+    view = saved[1]
 except (OSError, ValueError, KeyError) as error:
     st.error(f"Manual review required. The hospital sitrep could not be processed. {error}")
     st.stop()
 
 st.caption(
-    f"{'Public demo · Synthetic data' if demo_mode else 'Coursework dataset'} · "
+    "Coursework dataset · "
     f"Forecast for {view['date']:%d %B %Y} · "
     f"Latest sitrep {view['last_sitrep']:%d %B %Y}"
 )
