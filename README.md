@@ -7,7 +7,7 @@ This coursework demonstration helps a hospital duty manager decide when to revie
 3. Check the projected occupancy and the number of additional staffed beds needed to reach 95% occupancy or below.
 4. Open **How well did it work?** to see how often the alert spotted high-pressure days in the test period.
 
-The hosted app asks you to upload the lecturer’s `Royal_Hope_Hospital_Daily_Sitrep.csv`. The dashboard calculates the figures from that file during your session. For local use, place the CSV beside `app.py` to load it automatically. The forecast refers to the day after the latest record in the dataset.
+The dashboard automatically loads the lecturer’s `Royal_Hope_Hospital_Daily_Sitrep.csv` from this repository. Visitors can use the deployed dashboard as soon as it opens. The forecast refers to the day after the latest record in the dataset.
 
 ## Run locally
 
