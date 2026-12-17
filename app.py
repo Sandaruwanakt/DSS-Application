@@ -133,6 +133,60 @@ def scenario_chart(base_occupancy, scenario_occupancy, review_rate):
     return (bars + rules).resolve_scale(color="independent").properties(height=105)
 
 
+def demand_curve(base_beds, capacity, selected_shock, review_rate):
+    upper = max(80, selected_shock)
+    shocks = list(range(upper + 1))
+    points = pd.DataFrame({
+        "Extra occupied beds": shocks,
+        "Projected occupancy": [(base_beds + shock) / capacity for shock in shocks],
+    })
+    thresholds = pd.DataFrame({
+        "Threshold": ["Review trigger", "Planning target"],
+        "Projected occupancy": [review_rate, PRESSURE_RATE],
+    })
+    lower_limit = min(points["Projected occupancy"].min(), review_rate) - 0.015
+    upper_limit = max(points["Projected occupancy"].max(), PRESSURE_RATE) + 0.015
+    x = alt.X("Extra occupied beds:Q", title="Additional occupied beds",
+              scale=alt.Scale(domain=[0, upper], nice=False))
+    y = alt.Y("Projected occupancy:Q", axis=alt.Axis(format=".0%"),
+              scale=alt.Scale(domain=[max(0, lower_limit), upper_limit], nice=False))
+    line = alt.Chart(points).mark_line(color="#007D83", strokeWidth=3).encode(x=x, y=y)
+    selected = alt.Chart(points.loc[points["Extra occupied beds"].eq(selected_shock)]).mark_point(
+        size=120, filled=True, color="#007D83", stroke="white", strokeWidth=2,
+    ).encode(x=x, y=y, tooltip=[
+        "Extra occupied beds:Q", alt.Tooltip("Projected occupancy:Q", format=".1%"),
+    ])
+    guides = alt.Chart(thresholds).mark_rule(strokeDash=[5, 4], strokeWidth=2).encode(
+        y=y,
+        color=alt.Color("Threshold:N",
+                        scale=alt.Scale(domain=["Review trigger", "Planning target"],
+                                        range=["#A15C15", "#896383"]),
+                        legend=alt.Legend(title=None, orient="bottom")),
+        tooltip=["Threshold:N", alt.Tooltip("Projected occupancy:Q", format=".0%")],
+    )
+    return (line + guides + selected).properties(height=230)
+
+
+def policy_chart(scores):
+    labels = {
+        "Frozen rule": "Model alert",
+        "Always review": "Review every day",
+        "Routine monitoring only": "Routine monitoring",
+    }
+    columns = ["Pressure days flagged", "Pressure days missed", "Other days flagged"]
+    comparison = scores[columns].rename(index=labels).rename_axis("Policy").reset_index()
+    comparison = comparison.melt(id_vars="Policy", var_name="Outcome", value_name="Days")
+    return alt.Chart(comparison).mark_bar(cornerRadiusEnd=3).encode(
+        y=alt.Y("Policy:N", title=None, sort=list(labels.values())),
+        yOffset=alt.YOffset("Outcome:N", sort=columns),
+        x=alt.X("Days:Q", axis=alt.Axis(tickMinStep=1)),
+        color=alt.Color("Outcome:N", sort=columns,
+                        scale=alt.Scale(domain=columns, range=["#007D83", "#B62432", "#A15C15"]),
+                        legend=alt.Legend(title=None, orient="bottom")),
+        tooltip=["Policy:N", "Outcome:N", "Days:Q"],
+    ).properties(height=180)
+
+
 st.set_page_config(page_title="Royal Hope | Bed Capacity Planner", page_icon="🏥", layout="wide")
 photo = ""
 if BANNER.is_file():
@@ -158,6 +212,15 @@ st.html(f"""
         font-size: clamp(2rem, 5vw, 4rem); line-height: 1.07; letter-spacing: -.04em;}}
       .capacity-hero p {{margin: 0; max-width: 37rem; color: #f4faf9;}}
       .capacity-hero .hospital {{font-size: .9rem; font-weight: 700; color: #bbede5;}}
+      [data-testid="stMetric"] {{
+        border: 1px solid rgba(0,125,131,.23);
+        border-top: 3px solid #007d83;
+        border-radius: .65rem;
+        padding: .65rem .8rem;
+        min-height: 6.75rem;
+      }}
+      [data-testid="stMetricLabel"] p {{white-space: normal;}}
+      [data-testid="stMetricValue"] {{font-variant-numeric: tabular-nums;}}
     </style>
     <header class="capacity-hero">
       <p class="hospital">Royal Hope Hospital · Emergency department</p>
@@ -238,6 +301,11 @@ with plan_tab:
             st.caption("The duty manager checks live occupancy, discharges and staffing before opening beds.")
 
     st.markdown("#### Compare demand scenarios")
+    st.altair_chart(
+        demand_curve(view["occupied_beds"], capacity, shock, view["rate"]),
+        width="stretch",
+    )
+    st.caption(f"The dot shows your selected scenario with {capacity} staffed beds.")
     rows = []
     for extra_demand in sorted({0, 10, 20, 30, shock}):
         projected = view["occupied_beds"] + extra_demand
@@ -285,7 +353,9 @@ with test_tab:
     if history["Missed pressure day"].any():
         st.caption("Red diamonds mark observed pressure days that did not trigger a review.")
     st.markdown("#### Decision comparison")
-    st.dataframe(scores, width="stretch")
+    st.altair_chart(policy_chart(scores), width="stretch")
+    with st.expander("View exact policy counts and cost scores"):
+        st.dataframe(scores, width="stretch")
     st.caption(
         f"Illustrative cost: {MISSED_PRESSURE_COST} points per missed pressure day "
         f"and {OTHER_REVIEW_COST} per review on another day."
