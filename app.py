@@ -14,6 +14,7 @@ from capacity_dss import (
     MISSED_PRESSURE_COST,
     OTHER_REVIEW_COST,
     PRESSURE_RATE,
+    calibrate_bed_uncertainty,
     capacity_decision,
     compare_policies,
     explain_next_day,
@@ -22,6 +23,7 @@ from capacity_dss import (
     load_sitrep,
     occupied_forecast,
     rolling_forecasts,
+    rescore_policies,
     select_rule,
 )
 
@@ -38,6 +40,7 @@ def load_dashboard(source):
     rule = select_rule(forecasts, development_dates, planned, pressure).iloc[0]
     method, rate = rule["Method"], float(rule["Review threshold"])
     date, ridge, estimates = forecast_next_day(data, features)
+    uncertainty = calibrate_bed_uncertainty(data, forecasts, method, development_dates, test_dates)
     historical = pd.DataFrame({
         "Observed": data.loc[test_dates, "beds_occupied"],
         "Decision forecast": occupied_forecast(forecasts, method, test_dates),
@@ -62,6 +65,7 @@ def load_dashboard(source):
         "history": historical,
         "policy_scores": compare_policies(forecasts, test_dates, planned, pressure, method, rate),
         "accuracy": forecast_accuracy(data, forecasts, test_dates),
+        "uncertainty": uncertainty,
         "explanations": {
             target: explain_next_day(data, features, target)
             for target in ("attendances", "beds_occupied")
@@ -239,6 +243,24 @@ def accuracy_chart(accuracy):
     return (bars + labels).properties(height=210)
 
 
+def cost_chart(scores):
+    costs = scores["Decision cost"].rename(index={
+        "Frozen rule": "Model alert", "Always review": "Review every day",
+        "Routine monitoring only": "Routine monitoring",
+    }).rename_axis("Policy").reset_index()
+    best = costs["Decision cost"].min()
+    base = alt.Chart(costs).encode(
+        y=alt.Y("Policy:N", sort=alt.SortField("Decision cost", order="ascending"), title=None),
+        x=alt.X("Decision cost:Q", title="Illustrative cost points"),
+        tooltip=["Policy:N", "Decision cost:Q"],
+    )
+    bars = base.mark_bar(size=27, cornerRadiusEnd=3).encode(
+        color=alt.condition(alt.datum["Decision cost"] == best,
+                            alt.value("#007D83"), alt.value("#90A4B5")),
+    )
+    return bars.properties(height=155)
+
+
 st.set_page_config(page_title="Royal Hope | Bed Capacity Planner", page_icon="🏥", layout="wide")
 photo = ""
 if BANNER.is_file():
@@ -282,6 +304,8 @@ st.html(f"""
         background: #e9f6f2; color: #14584d; border: 1px solid #b5ded2;
         display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;}}
       .decision-summary.review {{background: #fff3df; color: #79440c; border-color: #eac898;}}
+      .decision-summary.high-pressure {{background: #fce9dc; color: #8c420d; border-color: #efc3a7;}}
+      .decision-summary.critical {{background: #fbe5e6; color: #96242f; border-color: #edb2b6;}}
       .decision-summary p {{margin: .28rem 0 0; color: inherit; font-size: .9rem;}}
       .decision-summary strong {{font-size: clamp(1.25rem, 2.2vw, 1.75rem); line-height: 1.2;}}
       .decision-summary .decision-target {{font-size: .88rem; text-align: right; font-weight: 650;}}
@@ -315,7 +339,7 @@ try:
         csv_data = upload.getvalue()
     fingerprint = sha256(csv_data).hexdigest()
     saved = st.session_state.get("coursework_view")
-    if saved is None or saved[0] != fingerprint or "explanations" not in saved[1]:
+    if saved is None or saved[0] != fingerprint or "uncertainty" not in saved[1]:
         st.session_state.pop("coursework_view", None)
         with st.spinner("Calculating forecasts and backtest results…"):
             saved = (fingerprint, load_dashboard(BytesIO(csv_data)))
@@ -355,15 +379,22 @@ with plan_tab:
     projected_beds = view["occupied_beds"] + shock
     decision = capacity_decision(projected_beds, capacity, view["rate"], PRESSURE_RATE)
     relation = "at or above" if decision.review else "below"
-    review_class = " review" if decision.review else ""
+    review_class = {"Normal": "", "Watch": " review", "High pressure": " high-pressure",
+                    "Critical": " critical"}[decision.risk_level]
     st.html(f"""
         <div class="decision-summary{review_class}" role="status">
-            <div><strong>{decision.action}</strong>
+            <div><strong>{decision.risk_level} · {decision.action}</strong>
             <p>Occupancy is {relation} the {view['rate']:.0%} review trigger.</p></div>
             <div class="decision-target">Review trigger {view["rate"]:.0%}<br>
             Planning target {PRESSURE_RATE:.0%}</div>
         </div>
     """)
+    st.caption(
+        f"Normal below {view['rate']:.0%} · Watch from {view['rate']:.0%} to below "
+        f"{PRESSURE_RATE:.0%} · High pressure from {PRESSURE_RATE:.0%} to below 100% · Critical at 100% or higher."
+        if view["rate"] < PRESSURE_RATE else
+        f"Normal below {PRESSURE_RATE:.0%} · High pressure from {PRESSURE_RATE:.0%} to below 100% · Critical at 100% or higher."
+    )
 
     demand, beds, occupancy, extra = st.columns(4)
     demand.metric("Forecast A&E attendances", f"{view['attendances']:.0f}")
@@ -377,6 +408,28 @@ with plan_tab:
         "Extra staffed beds", decision.extra_staffed_beds,
         help=f"Additional staffed beds needed to bring projected occupancy to {PRESSURE_RATE:.0%} or below.",
     )
+
+    uncertainty = view["uncertainty"]
+    margin = uncertainty["margin"]
+    lower_beds, upper_beds = max(0, projected_beds - margin), projected_beds + margin
+    upper_decision = capacity_decision(upper_beds, capacity, view["rate"], PRESSURE_RATE)
+    with st.container(border=True):
+        st.markdown("#### Forecast uncertainty")
+        low, high, coverage = st.columns(3)
+        low.metric("Lower occupancy estimate", f"{lower_beds / capacity:.1%}")
+        high.metric("Upper occupancy estimate", f"{upper_beds / capacity:.1%}")
+        coverage.metric("Historical interval coverage",
+                        f"{uncertainty['test_covered']} of {uncertainty['test_days']}")
+        st.write(
+            f"Empirical {uncertainty['level']:.0%} target range: {lower_beds:.1f}–{upper_beds:.1f} "
+            f"occupied beds. At the upper estimate, risk is **{upper_decision.risk_level}** "
+            f"and {upper_decision.extra_staffed_beds} additional staffed beds would meet the planning target."
+        )
+        st.caption(
+            f"Margin ±{margin:.1f} beds estimated from {uncertainty['development_days']} earlier "
+            "forecast errors. The later test coverage is shown above. The range is illustrative, "
+            "uses the selected demand shock as fixed, and has no guaranteed future coverage."
+        )
 
     with st.container(border=True):
         st.markdown("#### Current capacity position")
@@ -408,6 +461,7 @@ with plan_tab:
             "Projected occupied beds": projected,
             "Occupancy (%)": 100 * result.occupancy,
             "Extra staffed beds": result.extra_staffed_beds,
+            "Risk level": result.risk_level,
             "Action": result.action,
         })
     scenario_table = pd.DataFrame(rows).round(1)
@@ -489,6 +543,18 @@ with test_tab:
         f"Illustrative cost: {MISSED_PRESSURE_COST} points per missed pressure day "
         f"and {OTHER_REVIEW_COST} per review on another day."
     )
+    with st.container(border=True):
+        st.markdown("#### Decision cost sensitivity")
+        cost_left, cost_right = st.columns(2)
+        missed_cost = cost_left.slider("Cost per missed high-pressure day", 1, 10, MISSED_PRESSURE_COST)
+        other_cost = cost_right.slider("Cost per review on another day", 1, 10, OTHER_REVIEW_COST)
+        rescored = rescore_policies(scores, missed_cost, other_cost)
+        st.altair_chart(cost_chart(rescored), width="stretch")
+        st.dataframe(rescored[["Decision cost"]].sort_values("Decision cost"), width="stretch")
+        st.caption(
+            "Lower is better. These are illustrative relative costs applied to the same held-out decisions. "
+            "Changing them does not refit the model or select a new alert threshold."
+        )
     with st.container(border=True):
         st.markdown("#### Forecast accuracy by model")
         st.altair_chart(accuracy_chart(view["accuracy"]), width="stretch")
