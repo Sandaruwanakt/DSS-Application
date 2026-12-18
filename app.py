@@ -102,7 +102,7 @@ def backtest_chart(history):
             alt.Tooltip("Decision forecast:Q", format=".1f"),
         ],
     )
-    return (lines + markers).properties(height=295)
+    return (lines + markers).properties(height=340)
 
 
 def scenario_chart(base_occupancy, scenario_occupancy, review_rate):
@@ -184,24 +184,59 @@ def demand_curve(base_beds, capacity, selected_shock, review_rate):
     return (line + guides + selected).properties(height=230)
 
 
-def policy_chart(scores):
+def policy_chart(scores, total_days):
     labels = {
         "Frozen rule": "Model alert",
         "Always review": "Review every day",
         "Routine monitoring only": "Routine monitoring",
     }
-    columns = ["Pressure days flagged", "Pressure days missed", "Other days flagged"]
-    comparison = scores[columns].rename(index=labels).rename_axis("Policy").reset_index()
+    columns = ["Pressure days flagged", "Other days flagged", "Pressure days missed", "Other days unflagged"]
+    comparison = scores.assign(**{
+        "Other days unflagged": total_days - scores["Total reviews"] - scores["Pressure days missed"],
+    })[columns].rename(index=labels).rename_axis("Policy").reset_index()
     comparison = comparison.melt(id_vars="Policy", var_name="Outcome", value_name="Days")
-    return alt.Chart(comparison).mark_bar(cornerRadiusEnd=3).encode(
-        y=alt.Y("Policy:N", title=None, sort=list(labels.values())),
-        yOffset=alt.YOffset("Outcome:N", sort=columns),
-        x=alt.X("Days:Q", axis=alt.Axis(tickMinStep=1)),
+    comparison["Order"] = comparison["Outcome"].map({name: i for i, name in enumerate(columns)})
+    comparison = comparison.sort_values(["Policy", "Order"])
+    comparison["Midpoint"] = comparison.groupby("Policy")["Days"].cumsum() - comparison["Days"] / 2
+    base = alt.Chart(comparison).encode(
+        y=alt.Y("Policy:N", title=None, sort=list(labels.values()),
+                axis=alt.Axis(labelLimit=160, labelPadding=10)),
+        x=alt.X("Days:Q", stack="zero", title="Days in test period",
+                scale=alt.Scale(domain=[0, total_days]), axis=alt.Axis(tickMinStep=1)),
+        order=alt.Order("Order:Q", sort="ascending"),
+    )
+    bars = base.mark_bar(size=28).encode(
         color=alt.Color("Outcome:N", sort=columns,
-                        scale=alt.Scale(domain=columns, range=["#007D83", "#B62432", "#A15C15"]),
-                        legend=alt.Legend(title=None, orient="bottom")),
+                        scale=alt.Scale(domain=columns, range=["#007D83", "#A15C15", "#B62432", "#526B81"]),
+                        legend=None),
         tooltip=["Policy:N", "Outcome:N", "Days:Q"],
-    ).properties(height=180)
+    )
+    text_labels = base.mark_text(color="white", fontWeight="bold").encode(
+        x=alt.X("Midpoint:Q", title="Days in test period",
+                scale=alt.Scale(domain=[0, total_days])), text=alt.condition(
+            alt.datum.Days > 0, alt.Text("Days:Q", format="d"), alt.value("")),
+    )
+    return (bars + text_labels).properties(height=210)
+
+
+def accuracy_chart(accuracy):
+    chart_data = accuracy.rename_axis("Method").reset_index()
+    ordered = chart_data.sort_values("Occupied-bed MAE")["Method"].tolist()
+    chart = alt.Chart(chart_data).encode(
+        y=alt.Y("Method:N", title=None, sort=ordered, axis=alt.Axis(labelLimit=180)),
+        x=alt.X("Occupied-bed MAE:Q", title="Average absolute error (beds)",
+                scale=alt.Scale(domainMin=0, nice=True)),
+        tooltip=["Method:N", alt.Tooltip("Attendance MAE:Q", format=".2f"),
+                 alt.Tooltip("Occupied-bed MAE:Q", format=".2f")],
+    )
+    bars = chart.mark_bar(size=26, cornerRadiusEnd=3).encode(
+        color=alt.condition(alt.datum.Method == "Ridge regression", alt.value("#007D83"),
+                            alt.value("#90A4B5")),
+    )
+    labels = chart.mark_text(align="right", dx=-7, color="white", fontWeight="bold").encode(
+        text=alt.Text("Occupied-bed MAE:Q", format=".2f"),
+    )
+    return (bars + labels).properties(height=210)
 
 
 st.set_page_config(page_title="Royal Hope | Bed Capacity Planner", page_icon="🏥", layout="wide")
@@ -406,27 +441,59 @@ with test_tab:
         f"{history.index[0]:%d %b} to {history.index[-1]:%d %b %Y} · {len(history)} test days · "
         f"{view['method']} with a {view['rate']:.0%} review threshold"
     )
-    st.write(f"A high-pressure day is one when at least {PRESSURE_RATE:.0%} of staffed beds were occupied.")
+    st.write(
+        f"Replays {len(history)} one-day-ahead forecasts and compares each prediction with the actual sitrep. "
+        f"A high-pressure day means actual occupancy reached {PRESSURE_RATE:.0%} or higher."
+    )
     scores = view["policy_scores"]
     frozen = scores.loc["Frozen rule"]
-    hits, misses, reviews = st.columns(3)
+    hits, misses, reviews, recall = st.columns(4)
     pressure_days = frozen["Pressure days flagged"] + frozen["Pressure days missed"]
     hits.metric("Pressure days flagged", f"{frozen['Pressure days flagged']} of {pressure_days}")
     misses.metric("Pressure days missed", int(frozen["Pressure days missed"]))
     reviews.metric("Total reviews", f"{frozen['Total reviews']} of {len(history)}")
-    st.altair_chart(backtest_chart(history), width="stretch")
-    if history["Missed pressure day"].any():
-        st.caption("Red diamonds mark observed pressure days that did not trigger a review.")
-    st.markdown("#### Decision comparison")
-    st.altair_chart(policy_chart(scores), width="stretch")
+    recall.metric("Pressure detection rate",
+                  f"{frozen['Pressure days flagged'] / pressure_days:.1%}" if pressure_days else "N/A")
+    with st.container(border=True):
+        st.markdown("#### Forecast vs actual occupied beds")
+        st.altair_chart(backtest_chart(history), width="stretch")
+        st.caption("The review trigger applies to the forecast. The pressure threshold applies to the actual occupied beds.")
+        if history["Missed pressure day"].any():
+            dates = ", ".join(day.strftime("%d %b %Y") for day in history.index[history["Missed pressure day"]])
+            st.warning(f"Red diamonds mark missed high-pressure days: {dates}.")
+    with st.container(border=True):
+        st.markdown("#### Decision policy comparison")
+        st.altair_chart(policy_chart(scores, len(history)), width="stretch")
+        st.html("""
+            <div class="capacity-legend" aria-label="Decision outcomes">
+                <span><i style="background:#007d83"></i>Pressure days caught</span>
+                <span><i style="background:#a15c15"></i>Other days reviewed</span>
+                <span><i style="background:#b62432"></i>Pressure days missed</span>
+                <span><i style="background:#526b81"></i>Other days unflagged</span>
+            </div>
+        """)
+        always = scores.loc["Always review"]
+        st.write(
+            f"The model triggered {frozen['Other days flagged']} reviews on days below the pressure threshold. "
+            f"Compared with reviewing every day, it saved {always['Total reviews'] - frozen['Total reviews']} "
+            f"reviews and missed {frozen['Pressure days missed']} pressure days."
+        )
+        st.caption(
+            f"Illustrative cost score (lower is better): model {frozen['Decision cost']} · "
+            f"review every day {always['Decision cost']} · "
+            f"routine monitoring {scores.loc['Routine monitoring only', 'Decision cost']}."
+        )
     with st.expander("View exact policy counts and cost scores"):
         st.dataframe(scores, width="stretch")
     st.caption(
         f"Illustrative cost: {MISSED_PRESSURE_COST} points per missed pressure day "
         f"and {OTHER_REVIEW_COST} per review on another day."
     )
-    st.markdown("#### Forecast accuracy")
-    st.dataframe(view["accuracy"].sort_values("Occupied-bed MAE").round(2), width="stretch")
+    with st.container(border=True):
+        st.markdown("#### Forecast accuracy by model")
+        st.altair_chart(accuracy_chart(view["accuracy"]), width="stretch")
+        st.caption("Mean absolute error (MAE) measures the average size of the prediction error. Lower values indicate smaller errors.")
+        st.dataframe(view["accuracy"].sort_values("Occupied-bed MAE").round(2), width="stretch")
 
 with explain_tab:
     st.subheader("Explainable AI assistant")
