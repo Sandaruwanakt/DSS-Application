@@ -62,13 +62,44 @@ def make_features(history, dates):
     return features
 
 
+def fit_ridge(training_features, target):
+    model = make_pipeline(StandardScaler(), Ridge(alpha=RIDGE_ALPHA))
+    model.fit(training_features, target)
+    return model
+
+
 def predict_ridge(training_features, training_targets, forecast_features):
     predictions = {}
     for target in TARGETS:
-        model = make_pipeline(StandardScaler(), Ridge(alpha=RIDGE_ALPHA))
-        model.fit(training_features, training_targets[target])
+        model = fit_ridge(training_features, training_targets[target])
         predictions[target] = max(0.0, float(model.predict(forecast_features)[0]))
     return predictions
+
+
+def explain_next_day(data, features, target):
+    """Decompose the Ridge prediction relative to the training feature means."""
+    tomorrow = data.index.max() + pd.Timedelta(days=1)
+    inputs = make_features(data, pd.DatetimeIndex([tomorrow]))
+    model = fit_ridge(features, data.loc[features.index, target])
+    scaled = model.named_steps["standardscaler"].transform(inputs)[0]
+    ridge = model.named_steps["ridge"]
+    contributions = pd.Series(scaled * ridge.coef_, index=features.columns)
+    baseline = float(ridge.intercept_)
+    raw = baseline + float(contributions.sum())
+    prediction = max(0.0, raw)
+    groups = {"Day of week": float(contributions.loc[contributions.index.str.startswith("weekday_")].sum())}
+    labels = {"attendances": "A&E attendances", "beds_occupied": "Occupied beds",
+              "admissions": "Admissions"}
+    for column, label in labels.items():
+        for suffix, period in [("lag1", "Yesterday"), ("lag7", "Last week"),
+                               ("weekday_mean", "Four matching weekdays")]:
+            feature = f"{column}_{suffix}"
+            if feature in contributions:
+                groups[f"{label} · {period}"] = float(contributions[feature])
+    if raw < 0:
+        groups["Non-negative forecast adjustment"] = -raw
+    assert np.isclose(baseline + sum(groups.values()), prediction)
+    return {"baseline": baseline, "prediction": prediction, "contributions": groups}
 
 
 def rolling_forecasts(data):
