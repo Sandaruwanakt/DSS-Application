@@ -8,6 +8,7 @@ from pathlib import Path
 import altair as alt
 import pandas as pd
 import streamlit as st
+from math import ceil, floor
 
 from capacity_dss import (
     MISSED_PRESSURE_COST,
@@ -15,6 +16,7 @@ from capacity_dss import (
     PRESSURE_RATE,
     capacity_decision,
     compare_policies,
+    explain_next_day,
     forecast_accuracy,
     forecast_next_day,
     load_sitrep,
@@ -60,6 +62,10 @@ def load_dashboard(source):
         "history": historical,
         "policy_scores": compare_policies(forecasts, test_dates, planned, pressure, method, rate),
         "accuracy": forecast_accuracy(data, forecasts, test_dates),
+        "explanations": {
+            target: explain_next_day(data, features, target)
+            for target in ("attendances", "beds_occupied")
+        },
     }
 
 
@@ -258,7 +264,7 @@ try:
         csv_data = upload.getvalue()
     fingerprint = sha256(csv_data).hexdigest()
     saved = st.session_state.get("coursework_view")
-    if saved is None or saved[0] != fingerprint:
+    if saved is None or saved[0] != fingerprint or "explanations" not in saved[1]:
         st.session_state.pop("coursework_view", None)
         with st.spinner("Calculating forecasts and backtest results…"):
             saved = (fingerprint, load_dashboard(BytesIO(csv_data)))
@@ -273,7 +279,7 @@ st.html(
     f'<span>Last available sitrep <b>{view["last_sitrep"]:%d %b %Y}</b></span>'
     '<span>Source <b>Coursework dataset</b></span></div>'
 )
-plan_tab, test_tab = st.tabs(["Capacity planner", "Backtest"])
+plan_tab, test_tab, explain_tab = st.tabs(["Capacity planner", "Backtest", "Explainable AI"])
 
 
 def reset_scenario(default_capacity):
@@ -398,3 +404,78 @@ with test_tab:
     )
     st.markdown("#### Forecast accuracy")
     st.dataframe(view["accuracy"].sort_values("Occupied-bed MAE").round(2), width="stretch")
+
+with explain_tab:
+    st.subheader("Explainable AI assistant")
+    st.caption("Evidence-based answers calculated from the current scenario, fitted model and historical test results.")
+    question = st.radio(
+        "What would you like to understand?",
+        ["Why this recommendation?", "What influenced the forecast?",
+         "What would change the decision?", "How reliable is the alert?"],
+        horizontal=True,
+    )
+    if question == "Why this recommendation?":
+        st.markdown(f"### {decision.action}")
+        st.write(
+            f"The selected scenario forecasts {projected_beds:.1f} occupied beds across "
+            f"{capacity} staffed beds. Dividing these gives {decision.occupancy:.1%} occupancy. "
+            f"The review trigger is {view['rate']:.0%}, and the planning target is {PRESSURE_RATE:.0%}."
+        )
+        if decision.extra_staffed_beds:
+            st.write(
+                f"At least {ceil(projected_beds / PRESSURE_RATE)} staffed beds would be needed "
+                f"to meet the planning target, an increase of {decision.extra_staffed_beds}."
+            )
+        else:
+            st.write("The planned capacity already meets the occupancy target for this scenario.")
+    elif question == "What influenced the forecast?":
+        target_label = st.radio("Forecast to explain", ["Occupied beds", "A&E attendances"], horizontal=True)
+        target = "beds_occupied" if target_label == "Occupied beds" else "attendances"
+        result = view["explanations"][target]
+        if target == "beds_occupied" and view["method"] != "Ridge regression":
+            st.info(f"The selected capacity rule uses {view['method']}. The chart explains the Ridge comparison forecast.")
+        st.markdown(f"### {result['prediction']:.1f} predicted {target_label.lower()}")
+        st.write(
+            f"The forecast starts from a training baseline of {result['baseline']:.1f}. "
+            "The signed contributions below show how the current inputs change that baseline."
+        )
+        contributions = pd.DataFrame({
+            "Feature": list(result["contributions"]),
+            "Contribution": list(result["contributions"].values()),
+        }).sort_values("Contribution")
+        chart = alt.Chart(contributions).mark_bar(cornerRadius=3).encode(
+            y=alt.Y("Feature:N", sort=contributions["Feature"].tolist(), title=None),
+            x=alt.X("Contribution:Q", title=f"Change in predicted {target_label.lower()}"),
+            color=alt.condition(alt.datum.Contribution >= 0, alt.value("#A15C15"), alt.value("#007D83")),
+            tooltip=["Feature:N", alt.Tooltip("Contribution:Q", format="+.2f")],
+        ).properties(height=300)
+        st.altair_chart(chart, width="stretch")
+        st.caption("These are exact additive model contributions relative to training means. They describe the fitted model's associations.")
+    elif question == "What would change the decision?":
+        if decision.review:
+            beds_below_review = floor(projected_beds / view["rate"]) + 1
+            st.write(
+                f"With demand held fixed, {beds_below_review} staffed beds would put occupancy "
+                f"below the {view['rate']:.0%} review trigger. Reaching the planning target "
+                f"requires {decision.extra_staffed_beds} additional staffed beds."
+            )
+        else:
+            demand_to_review = max(0, ceil(capacity * view["rate"] - projected_beds))
+            st.write(
+                f"With staffed capacity held fixed, {demand_to_review} more occupied beds "
+                f"would reach the {view['rate']:.0%} review trigger."
+            )
+        st.caption("Adjust the controls in Capacity planner to explore these alternatives.")
+    else:
+        rule = view["policy_scores"].loc["Frozen rule"]
+        always = view["policy_scores"].loc["Always review"]
+        st.write(
+            f"On the 45-day held-out test, the rule caught {rule['Pressure days flagged']} "
+            f"pressure days, missed {rule['Pressure days missed']} and triggered "
+            f"{rule['Total reviews']} reviews."
+        )
+        st.write(
+            f"The illustrative decision cost was {rule['Decision cost']} points for the model alert "
+            f"and {always['Decision cost']} for reviewing every day. "
+            "The duty manager should confirm live capacity, expected discharges and staffing."
+        )
