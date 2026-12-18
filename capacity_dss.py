@@ -136,6 +136,7 @@ class CapacityDecision:
     occupancy: float
     review: bool
     extra_staffed_beds: int
+    risk_level: str
 
     @property
     def action(self):
@@ -151,15 +152,56 @@ def capacity_decision(predicted_beds, staffed_beds, review_rate, pressure_rate):
         raise ValueError('Review and pressure thresholds must be ordered and in (0, 1].')
 
     occupancy = predicted_beds / staffed_beds
+    if occupancy >= 1:
+        risk_level = "Critical"
+    elif occupancy >= pressure_rate:
+        risk_level = "High pressure"
+    elif occupancy >= review_rate:
+        risk_level = "Watch"
+    else:
+        risk_level = "Normal"
     return CapacityDecision(
         occupancy=occupancy,
         review=occupancy >= review_rate,
         extra_staffed_beds=max(0, ceil(predicted_beds / pressure_rate) - int(staffed_beds)),
+        risk_level=risk_level,
     )
 
 
 def occupied_forecast(forecasts, method, dates):
     return forecasts.loc[forecasts['method'].eq(method), 'beds_occupied'].loc[dates]
+
+
+def calibrate_bed_uncertainty(data, forecasts, method, development_dates, test_dates, level=0.90):
+    """Estimate an empirical prediction margin from development forecast errors."""
+    if not 0 < level < 1:
+        raise ValueError("Interval level must be between zero and one.")
+    development = occupied_forecast(forecasts, method, development_dates)
+    errors = (data.loc[development_dates, "beds_occupied"] - development).abs()
+    if errors.empty or not np.isfinite(errors).all():
+        raise ValueError("Complete development forecast errors are required.")
+    # Finite-sample upper order statistic. Serial dependence and rule selection
+    # limit the interpretation of the nominal coverage rate.
+    rank = min(len(errors), ceil((len(errors) + 1) * level))
+    margin = float(np.sort(errors.to_numpy())[rank - 1])
+    test = occupied_forecast(forecasts, method, test_dates)
+    actual = data.loc[test_dates, "beds_occupied"]
+    covered = int(actual.between((test - margin).clip(lower=0), test + margin).sum())
+    return {"level": level, "margin": margin, "development_days": len(errors),
+            "test_covered": covered, "test_days": len(test)}
+
+
+def rescore_policies(scores, missed_pressure_cost, other_review_cost):
+    """Compare the same held-out decisions under different assumed costs."""
+    if not all(np.isfinite(cost) and cost >= 0
+               for cost in (missed_pressure_cost, other_review_cost)):
+        raise ValueError("Decision costs must be finite and non-negative.")
+    result = scores.copy()
+    result["Decision cost"] = (
+        missed_pressure_cost * result["Pressure days missed"]
+        + other_review_cost * result["Other days flagged"]
+    )
+    return result
 
 
 def evaluate_alerts(prediction, capacity, pressure, review_rate):
