@@ -195,13 +195,13 @@ if BANNER.is_file():
 st.html(f"""
     <style>
       .capacity-hero {{
-        margin-bottom: .7rem;
-        padding: clamp(1.5rem, 4vw, 3.25rem);
-        min-height: clamp(12rem, 23vw, 18rem);
+        margin-bottom: 0;
+        padding: 1.25rem 1.75rem;
+        min-height: 7rem;
         display: flex;
         flex-direction: column;
         justify-content: center;
-        border-radius: 1.25rem;
+        border-radius: .85rem;
         color: white;
         background-color: #123b46;
         background-image: linear-gradient(90deg,#0b2833 0%,#102d39ee 42%,#102d397d 100%){photo};
@@ -209,25 +209,33 @@ st.html(f"""
         background-position: center;
       }}
       .capacity-hero h1 {{color: white; margin: .25rem 0 .55rem; padding: 0;
-        font-size: clamp(2rem, 5vw, 4rem); line-height: 1.07; letter-spacing: -.04em;}}
+        font-size: clamp(1.7rem, 3.4vw, 2.65rem); line-height: 1.07; letter-spacing: -.035em;}}
       .capacity-hero p {{margin: 0; max-width: 37rem; color: #f4faf9;}}
       .capacity-hero .hospital {{font-size: .9rem; font-weight: 700; color: #bbede5;}}
+      [data-testid="stMainBlockContainer"] {{
+        padding-top: 3rem; padding-bottom: 2rem; max-width: 1480px;
+      }}
       [data-testid="stMetric"] {{
-        border: 1px solid rgba(0,125,131,.23);
-        border-top: 3px solid #007d83;
-        border-radius: .65rem;
-        padding: .65rem .8rem;
-        min-height: 6.75rem;
+        border: 1px solid rgba(0,125,131,.25);
+        border-radius: .8rem;
+        padding: .7rem .9rem;
+        min-height: 6rem;
+        background: rgba(0,125,131,.035);
       }}
       [data-testid="stMetricLabel"] p {{white-space: normal;}}
       [data-testid="stMetricValue"] {{font-variant-numeric: tabular-nums;}}
       [data-testid="stMetricValue"] > div {{font-size: clamp(1.5rem, 2.5vw, 2.2rem);}}
-      [data-testid="stTabs"] [role="tab"] {{font-weight: 650; min-height: 2.65rem;}}
-      .decision-summary {{padding: .85rem 1rem; border-radius: .65rem;
-        background: rgba(0,125,131,.09); border-inline-start: 4px solid #007d83;}}
-      .decision-summary.review {{background: rgba(161,92,21,.11); border-inline-start-color: #a15c15;}}
-      .decision-summary p {{margin: .2rem 0 0;}}
-      .decision-summary strong {{font-size: 1.18rem;}}
+      [data-testid="stTabs"] [role="tab"] {{font-weight: 650; min-height: 2.75rem; padding-inline: 1rem;}}
+      .decision-summary {{padding: 1rem 1.25rem; border-radius: .85rem;
+        background: #e9f6f2; color: #14584d; border: 1px solid #b5ded2;
+        display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;}}
+      .decision-summary.review {{background: #fff3df; color: #79440c; border-color: #eac898;}}
+      .decision-summary p {{margin: .28rem 0 0; color: inherit; font-size: .9rem;}}
+      .decision-summary strong {{font-size: clamp(1.25rem, 2.2vw, 1.75rem); line-height: 1.2;}}
+      .decision-summary .decision-target {{font-size: .88rem; text-align: right; font-weight: 650;}}
+      .data-strip {{display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; font-size: .85rem; color: inherit;}}
+      .data-strip span {{opacity: .85;}}
+      .data-strip b {{font-weight: 650;}}
       @media (max-width: 640px) {{
         .capacity-hero {{background-position: 60% center; padding: 1.35rem;}}
       }}
@@ -235,7 +243,6 @@ st.html(f"""
     <header class="capacity-hero">
       <p class="hospital">Royal Hope Hospital · Emergency department</p>
       <h1>Bed capacity planner</h1>
-      <p>See whether tomorrow’s forecast calls for extra staffed beds.</p>
     </header>
 """)
 
@@ -261,10 +268,10 @@ except (OSError, ValueError, KeyError) as error:
     st.error(f"Manual review required. The hospital sitrep could not be processed. {error}")
     st.stop()
 
-st.caption(
-    "Coursework dataset · "
-    f"Forecast for {view['date']:%d %B %Y} · "
-    f"Latest sitrep {view['last_sitrep']:%d %B %Y}"
+st.html(
+    f'<div class="data-strip"><span>Forecast date <b>{view["date"]:%d %b %Y}</b></span>'
+    f'<span>Last available sitrep <b>{view["last_sitrep"]:%d %b %Y}</b></span>'
+    '<span>Source <b>Coursework dataset</b></span></div>'
 )
 plan_tab, test_tab = st.tabs(["Capacity planner", "Backtest"])
 
@@ -274,34 +281,32 @@ def reset_scenario(default_capacity):
     st.session_state["demand_shock"] = 0
 
 with plan_tab:
-    controls, recommendation = st.columns([1, 2.3], gap="large")
-    with controls:
-        with st.container(border=True):
-            st.markdown("#### Scenario controls")
+    with st.container(border=True):
+        st.markdown("#### Scenario controls")
+        staffed_col, shock_col, reset_col = st.columns([1.3, 2, 1], vertical_alignment="bottom")
+        with staffed_col:
             capacity = st.number_input(
                 "Planned staffed beds", min_value=1, step=1, value=view["default_capacity"],
                 key="staffed_beds",
             )
+        with shock_col:
             shock = st.slider("Additional occupied beds", 0, 80, 0, key="demand_shock")
-            st.button("Reset scenario", on_click=reset_scenario, args=(view["default_capacity"],))
-    with recommendation:
-        with st.container(border=True):
-            st.markdown("#### Capacity decision")
-            projected_beds = view["occupied_beds"] + shock
-            decision = capacity_decision(projected_beds, capacity, view["rate"], PRESSURE_RATE)
-            relation = "at or above" if decision.review else "below"
-            review_class = " review" if decision.review else ""
-            st.html(f"""
-                <div class="decision-summary{review_class}" role="status">
-                    <strong>{decision.action}</strong>
-                    <p>Projected occupancy is {relation} the {view['rate']:.0%} review trigger.</p>
-                </div>
-            """)
-            st.altair_chart(
-                scenario_chart(view["occupied_beds"] / capacity, decision.occupancy, view["rate"]),
-                width="stretch",
-            )
-            st.caption("The duty manager checks live occupancy, discharges and staffing before opening beds.")
+        with reset_col:
+            st.button("Reset scenario", on_click=reset_scenario,
+                      args=(view["default_capacity"],), width="stretch")
+
+    projected_beds = view["occupied_beds"] + shock
+    decision = capacity_decision(projected_beds, capacity, view["rate"], PRESSURE_RATE)
+    relation = "at or above" if decision.review else "below"
+    review_class = " review" if decision.review else ""
+    st.html(f"""
+        <div class="decision-summary{review_class}" role="status">
+            <div><strong>{decision.action}</strong>
+            <p>Occupancy is {relation} the {view['rate']:.0%} review trigger.</p></div>
+            <div class="decision-target">Review trigger {view["rate"]:.0%}<br>
+            Planning target {PRESSURE_RATE:.0%}</div>
+        </div>
+    """)
 
     demand, beds, occupancy, extra = st.columns(4)
     demand.metric("Forecast A&E attendances", f"{view['attendances']:.0f}")
@@ -316,12 +321,20 @@ with plan_tab:
         help=f"Additional staffed beds needed to bring projected occupancy to {PRESSURE_RATE:.0%} or below.",
     )
 
-    st.markdown("#### Occupancy as demand rises")
-    st.altair_chart(
-        demand_curve(view["occupied_beds"], capacity, shock, view["rate"]),
-        width="stretch",
-    )
-    st.caption(f"The dot shows your selected scenario with {capacity} staffed beds.")
+    with st.container(border=True):
+        st.markdown("#### Current capacity position")
+        st.altair_chart(
+            scenario_chart(view["occupied_beds"] / capacity, decision.occupancy, view["rate"]),
+            width="stretch",
+        )
+        st.caption("Before opening beds, confirm live occupancy, expected discharges and staffing.")
+    with st.container(border=True):
+        st.markdown("#### Occupancy as demand rises")
+        st.altair_chart(
+            demand_curve(view["occupied_beds"], capacity, shock, view["rate"]),
+            width="stretch",
+        )
+        st.caption(f"The dot shows your selected scenario with {capacity} staffed beds.")
     rows = []
     for extra_demand in sorted({0, 10, 20, 30, shock}):
         projected = view["occupied_beds"] + extra_demand
@@ -334,6 +347,7 @@ with plan_tab:
             "Action": result.action,
         })
     scenario_table = pd.DataFrame(rows).round(1)
+    st.markdown("#### Scenario results")
     st.dataframe(
         scenario_table, hide_index=True, width="stretch",
         column_config={
