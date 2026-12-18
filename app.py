@@ -111,32 +111,43 @@ def scenario_chart(base_occupancy, scenario_occupancy, review_rate):
         "Case": labels,
         "Occupancy": [base_occupancy, scenario_occupancy],
     })
-    thresholds = pd.DataFrame({
-        "Threshold": ["Review trigger", "Planning target", "Staffed capacity"],
-        "Occupancy": [review_rate, PRESSURE_RATE, 1.0],
-    })
-    upper_limit = max(1.04, scenario_occupancy * 1.04)
+    thresholds = pd.DataFrame([
+        {"Case": case, "Threshold": name, "Occupancy": value}
+        for case in labels
+        for name, value in [
+            ("Review trigger", review_rate), ("Planning target", PRESSURE_RATE),
+            ("Staffed capacity", 1.0),
+        ]
+    ])
+    upper_limit = max(1.12, base_occupancy * 1.15, scenario_occupancy * 1.15)
     axis = alt.X(
-        "Occupancy:Q", title="Projected occupancy", axis=alt.Axis(format=".0%"),
-        scale=alt.Scale(domain=[0, upper_limit]),
+        "Occupancy:Q", title="Projected occupancy",
+        axis=alt.Axis(format=".0%", tickCount=6, labelOverlap=True),
+        scale=alt.Scale(domain=[0, upper_limit], nice=False),
     )
-    bars = alt.Chart(values).mark_bar(size=20, cornerRadiusEnd=4).encode(
+    rows = alt.Y("Case:N", sort=labels, title=None,
+                 scale=alt.Scale(domain=labels, paddingInner=0.35),
+                 axis=alt.Axis(labelLimit=160, labelPadding=12, labelFontSize=12))
+    bars = alt.Chart(values).mark_bar(size=24, cornerRadiusEnd=4).encode(
         x=axis,
-        y=alt.Y("Case:N", sort=labels, title=None),
+        y=rows,
         color=alt.Color("Case:N", scale=alt.Scale(
             domain=labels, range=["#8ea5b8", "#007d83"],
         ), legend=None),
         tooltip=["Case:N", alt.Tooltip("Occupancy:Q", format=".1%")],
     )
-    rules = alt.Chart(thresholds).mark_rule(strokeWidth=2).encode(
-        x=axis,
+    rules = alt.Chart(thresholds).mark_tick(orient="vertical", size=42, thickness=3).encode(
+        x=axis, y=rows,
         color=alt.Color("Threshold:N", scale=alt.Scale(
-            domain=thresholds["Threshold"].tolist(), range=["#a15c15", "#896383", "#243a51"],
-        ), legend=alt.Legend(title=None, orient="bottom")),
-        strokeDash=alt.value([4, 3]),
+            domain=["Review trigger", "Planning target", "Staffed capacity"],
+            range=["#a15c15", "#896383", "#243a51"],
+        ), legend=None),
         tooltip=["Threshold:N", alt.Tooltip("Occupancy:Q", format=".0%")],
     )
-    return (bars + rules).resolve_scale(color="independent").properties(height=105)
+    annotations = alt.Chart(values).mark_text(
+        align="right", dx=-8, fontWeight="bold", color="white", fontSize=13,
+    ).encode(x=axis, y=rows, text=alt.Text("Occupancy:Q", format=".1%"))
+    return (bars + rules + annotations).resolve_scale(color="independent").properties(height=180)
 
 
 def demand_curve(base_beds, capacity, selected_shock, review_rate):
@@ -242,6 +253,11 @@ st.html(f"""
       .data-strip {{display: flex; flex-wrap: wrap; gap: .5rem 1.2rem; font-size: .85rem; color: inherit;}}
       .data-strip span {{opacity: .85;}}
       .data-strip b {{font-weight: 650;}}
+      .capacity-legend {{display: flex; flex-wrap: wrap; gap: .5rem 1.5rem;
+        align-items: center; font-size: .85rem; margin: .1rem 0 .3rem;}}
+      .capacity-legend span {{display: inline-flex; align-items: center; gap: .4rem;}}
+      .capacity-legend i {{width: .8rem; height: .8rem; border-radius: .15rem; display: inline-block;}}
+      [data-testid="stTabs"] [aria-selected="true"] {{color: #007d83;}}
       @media (max-width: 640px) {{
         .capacity-hero {{background-position: 60% center; padding: 1.35rem;}}
       }}
@@ -333,6 +349,13 @@ with plan_tab:
             scenario_chart(view["occupied_beds"] / capacity, decision.occupancy, view["rate"]),
             width="stretch",
         )
+        st.html(f"""
+            <div class="capacity-legend" aria-label="Occupancy thresholds">
+                <span><i style="background:#a15c15"></i>Review trigger {view["rate"]:.0%}</span>
+                <span><i style="background:#896383"></i>Planning target {PRESSURE_RATE:.0%}</span>
+                <span><i style="background:#243a51"></i>Staffed capacity 100%</span>
+            </div>
+        """)
         st.caption("Before opening beds, confirm live occupancy, expected discharges and staffing.")
     with st.container(border=True):
         st.markdown("#### Occupancy as demand rises")
